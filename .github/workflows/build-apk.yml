@@ -1,31 +1,81 @@
-name: Unzip Project
+name: Build Android APK
 
 on:
   workflow_dispatch:
-
-permissions:
-  contents: write
+  push:
+    branches: [main, master]
 
 jobs:
-  unzip:
+  build-apk:
+    name: Build Standalone Android APK (Testing Only)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-      - name: Extract zip into repo root
+      - name: Detect Project Directory
+        id: detect
         run: |
-          ZIP=$(ls *.zip | head -n 1)
-          echo "Extracting: $ZIP"
-          unzip -q "$ZIP" -d /tmp/extracted
-          SRC=$(dirname "$(find /tmp/extracted -name package.json -not -path '*/node_modules/*' -print -quit)")
-          echo "Project root inside zip: $SRC"
-          rsync -a --exclude='.git' --exclude='.github' "$SRC"/ ./
-          git rm -q "$ZIP"
+          if [ -f "package.json" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "DeviceInfoPro/package.json" ]; then
+            echo "dir=DeviceInfoPro" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::package.json not found in repository root or DeviceInfoPro/"
+            exit 1
+          fi
 
-      - name: Commit and push
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Install Dependencies
+        working-directory: ${{ steps.detect.outputs.dir }}
         run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@users.noreply.github.com"
-          git add -A
-          git commit -m "chore: extract project from zip"
-          git push
+          # A stale/foreign package-lock.json makes `npm ci` fail; fall back to a fresh resolve.
+          if [ -f package-lock.json ] && npm ci --legacy-peer-deps; then
+            echo "Installed from lock file"
+          else
+            rm -rf node_modules package-lock.json
+            npm install --legacy-peer-deps
+          fi
+          test -d node_modules/expo || (echo "::error::node_modules/expo missing after install" && exit 1)
+
+      - name: Run Expo Prebuild
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: ./node_modules/.bin/expo prebuild --platform android --no-install
+
+      - name: Build Standalone APK (Debug-Signed for Testing Only)
+        working-directory: ${{ steps.detect.outputs.dir }}/android
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
+        run: ./gradlew assembleRelease --no-daemon --stacktrace -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+
+      - name: Verify Produced APK Signing Status
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            echo "Found app-release.apk (Expo default debug-signed release APK for testing only — NOT Play Store release-signed)."
+          elif [ -f android/app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            echo "Found app-release-unsigned.apk (Unsigned APK — requires signing before installation)."
+          else
+            echo "No release APK found!" && exit 1
+          fi
+
+      - name: Upload APK Artifact (Testing Only — Not Release-Signed)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeviceInfoPro-Testing-APK
+          path: ${{ steps.detect.outputs.dir }}/android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
